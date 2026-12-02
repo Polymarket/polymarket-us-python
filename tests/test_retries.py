@@ -27,9 +27,16 @@ def _response(status_code: int, payload: dict | None = None) -> httpx.Response:
 class TestBackoff:
     """Backoff delay computation."""
 
-    def test_clamps_retry_after_to_ceiling(self) -> None:
-        assert _retry.backoff_delay(0, retry_after=3600) == _retry._BACKOFF_MAX_SECONDS
-        assert _retry.backoff_delay(0, retry_after=float("inf")) == _retry._BACKOFF_MAX_SECONDS
+    @pytest.mark.parametrize("delay", [30.0, 60.0, 3600.0])
+    def test_honors_retry_after_above_local_backoff_ceiling(self, delay: float) -> None:
+        assert _retry.backoff_delay(0, retry_after=delay) == delay
+
+    @pytest.mark.parametrize("delay", [-1.0, float("inf"), float("-inf"), float("nan")])
+    def test_invalid_retry_after_uses_local_backoff(self, delay: float) -> None:
+        assert 0.25 <= _retry.backoff_delay(0, retry_after=delay) <= 0.5
+
+    def test_generated_backoff_stays_capped(self) -> None:
+        assert 4.0 <= _retry.backoff_delay(10) <= 8.0
 
     def test_honors_small_retry_after(self) -> None:
         assert _retry.backoff_delay(5, retry_after=1.5) == 1.5
@@ -37,6 +44,18 @@ class TestBackoff:
 
 class TestSyncRetries:
     """Retry behavior for the synchronous client."""
+
+    @patch("time.sleep")
+    @patch.object(httpx.Client, "request")
+    def test_waits_for_server_retry_after(
+        self, mock_request: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        limited = _response(429)
+        limited.headers["Retry-After"] = "30"
+        mock_request.side_effect = [limited, _response(200, {"events": []})]
+        with PolymarketUS() as client:
+            assert client.events.list() == {"events": []}
+        mock_sleep.assert_called_once_with(30.0)
 
     @patch("time.sleep")
     @patch.object(httpx.Client, "request")
@@ -127,6 +146,18 @@ class TestSyncRetries:
 
 class TestAsyncRetries:
     """Retry behavior for the asynchronous client."""
+
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    @patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock)
+    async def test_async_waits_for_server_retry_after(
+        self, mock_request: AsyncMock, mock_sleep: AsyncMock
+    ) -> None:
+        limited = _response(429)
+        limited.headers["Retry-After"] = "30"
+        mock_request.side_effect = [limited, _response(200, {"events": []})]
+        async with AsyncPolymarketUS() as client:
+            assert await client.events.list() == {"events": []}
+        mock_sleep.assert_awaited_once_with(30.0)
 
     @patch("asyncio.sleep", new_callable=AsyncMock)
     @patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock)

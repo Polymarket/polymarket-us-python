@@ -1,14 +1,15 @@
 """Retry helpers shared by the sync and async clients.
 
-The Polymarket US API does not return ``Retry-After`` or ``X-RateLimit-*``
-headers, so backoff is computed client-side with exponential growth and jitter.
+Server ``Retry-After`` delays take precedence over client-side exponential
+backoff with jitter.
 Only idempotent methods are retried automatically: order placement and other
-``POST`` requests are never retried because the API has no idempotency key, so a
-retry after a partial failure could submit a duplicate order.
+``POST`` requests are never retried automatically: a retry after a partial
+failure could submit a duplicate order.
 """
 
 from __future__ import annotations
 
+import math
 import random
 
 DEFAULT_MAX_RETRIES = 2
@@ -36,13 +37,11 @@ def can_retry_method(method: str) -> bool:
 def backoff_delay(attempt: int, retry_after: float | None = None) -> float:
     """Compute the delay before the next retry attempt (0-indexed).
 
-    Honors an explicit ``Retry-After`` value when present (clamped to
-    ``_BACKOFF_MAX_SECONDS`` so a hostile or malformed header cannot make the
-    client sleep indefinitely); otherwise applies exponential backoff with equal
-    jitter to avoid thundering-herd retries.
+    Honors a finite, nonnegative ``Retry-After`` delay without shortening it;
+    otherwise applies capped exponential backoff with equal jitter.
     """
-    if retry_after is not None and retry_after >= 0:
-        return min(retry_after, _BACKOFF_MAX_SECONDS)
+    if retry_after is not None and math.isfinite(retry_after) and retry_after >= 0:
+        return retry_after
     capped = min(_BACKOFF_INITIAL_SECONDS * (2**attempt), _BACKOFF_MAX_SECONDS)
     return capped / 2 + random.random() * (capped / 2)
 
