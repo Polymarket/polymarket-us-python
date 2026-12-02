@@ -154,6 +154,22 @@ except APIConnectionError as e:
     print(f"Connection error: {e.message}")
 ```
 
+Cancel-all errors preserve the parsed body and the original HTTP response:
+
+```python
+from polymarket_us import APIStatusError
+
+try:
+    client.orders.cancel_all()
+except APIStatusError as error:
+    if isinstance(error.body, dict):
+        print(error.body.get("failedOrderIds"), error.body.get("details"))
+    print(error.response.headers.get("Retry-After"))
+```
+
+Reconcile `CANCEL_OUTCOME_UNKNOWN` orders before retrying. HTTP 429 alone does
+not prove no cancels applied; `error.response.text` retains non-JSON bodies too.
+
 ## Configuration
 
 ```python
@@ -172,6 +188,13 @@ failures — connection errors, timeouts, and `408`/`409`/`429`/`5xx` responses 
 using exponential backoff with jitter. Non-idempotent requests such as order
 placement are **never** retried automatically, so a network blip cannot submit a
 duplicate order. Set `max_retries=0` to disable retries.
+
+Automatic waits are capped at eight seconds. If the server supplies a numeric
+`Retry-After` delay above that limit, the client raises the existing status error
+without sleeping or retrying early; the response body and headers remain available
+for caller-managed recovery. Delays from zero through eight seconds are honored
+for eligible retries. Set `max_retries=0` to manage all retries yourself. Cancel-all
+uses `POST` and is never retried automatically.
 
 Every request sends a `User-Agent` and a generated `poly-correlation-id` so
 failures can be traced. The correlation id is attached to raised errors:

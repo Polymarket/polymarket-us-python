@@ -189,6 +189,8 @@ class AsyncPolymarketUS:
                 and attempt < self.max_retries
             ):
                 retry_after = _retry.retry_after_seconds(response.headers.get("Retry-After"))
+                if retry_after is not None and retry_after > _retry._BACKOFF_MAX_SECONDS:
+                    self._handle_error_response(response, correlation_id)
                 await asyncio.sleep(_retry.backoff_delay(attempt, retry_after))
                 attempt += 1
                 continue

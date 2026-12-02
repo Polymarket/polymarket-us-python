@@ -1,13 +1,16 @@
 """Tests for HTTP error handling."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from pytest_httpx import HTTPXMock
 
 from polymarket_us import (
     APIConnectionError,
     APITimeoutError,
+    AsyncPolymarketUS,
     AuthenticationError,
     BadRequestError,
     InternalServerError,
@@ -16,6 +19,56 @@ from polymarket_us import (
     PolymarketUS,
     RateLimitError,
 )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("json_body", [False, True], ids=["text", "json"])
+async def test_cancel_all_preserves_failure_response(
+    httpx_mock: HTTPXMock, asynchronous: bool, json_body: bool
+) -> None:
+    body = {
+        "code": 8,
+        "message": "Cancellation outcome is unknown",
+        "details": [
+            {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "domain": "orders",
+                "reason": "CANCEL_OUTCOME_UNKNOWN",
+            }
+        ],
+        "failedOrderIds": ["order-1", "order-2"],
+    }
+    raw_body = json.dumps(body) if json_body else "upstream rate limited"
+    httpx_mock.add_response(
+        status_code=429,
+        text=raw_body,
+        headers={
+            "Retry-After": "30",
+            "RateLimit-Limit": "5",
+            "RateLimit-Remaining": "0",
+            "RateLimit-Reset": "5",
+        },
+    )
+    secret = "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A="
+    with pytest.raises(RateLimitError) as caught:
+        if asynchronous:
+            async with AsyncPolymarketUS(key_id="test-key", secret_key=secret) as client:
+                await client.orders.cancel_all()
+        else:
+            with PolymarketUS(key_id="test-key", secret_key=secret) as sync_client:
+                sync_client.orders.cancel_all()
+
+    error = caught.value
+    assert error.status_code == 429
+    assert error.body == (body if json_body else None)
+    assert error.response.text == raw_body
+    assert error.message == (body["message"] if json_body else raw_body)
+    assert error.response.headers["retry-after"] == "30"
+    assert error.response.headers["ratelimit-limit"] == "5"
+    assert error.response.headers["ratelimit-remaining"] == "0"
+    assert error.response.headers["ratelimit-reset"] == "5"
+    assert len(httpx_mock.get_requests()) == 1
+    assert httpx_mock.get_request().method == "POST"
 
 
 class TestHTTPErrors:
