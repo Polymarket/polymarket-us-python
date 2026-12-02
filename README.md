@@ -189,9 +189,11 @@ using exponential backoff with jitter. Non-idempotent requests such as order
 placement are **never** retried automatically, so a network blip cannot submit a
 duplicate order. Set `max_retries=0` to disable retries.
 
-A finite, nonnegative `Retry-After` delay in seconds is honored in full, including
-values above the eight-second cap on locally generated backoff. This can extend
-the total call duration; use `max_retries=0` to manage waiting yourself. Cancel-all
+Automatic waits are capped at eight seconds. If the server supplies a numeric
+`Retry-After` delay above that limit, the client raises the existing status error
+without sleeping or retrying early; the response body and headers remain available
+for caller-managed recovery. Delays from zero through eight seconds are honored
+for eligible retries. Set `max_retries=0` to manage all retries yourself. Cancel-all
 uses `POST` and is never retried automatically.
 
 Every request sends a `User-Agent` and a generated `poly-correlation-id` so

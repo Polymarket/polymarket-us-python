@@ -1,5 +1,6 @@
 """Tests for automatic retries, User-Agent, and correlation-id behavior."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -10,6 +11,7 @@ from polymarket_us import (
     BadRequestError,
     InternalServerError,
     PolymarketUS,
+    RateLimitError,
     _retry,
 )
 
@@ -28,8 +30,8 @@ class TestBackoff:
     """Backoff delay computation."""
 
     @pytest.mark.parametrize("delay", [30.0, 60.0, 3600.0])
-    def test_honors_retry_after_above_local_backoff_ceiling(self, delay: float) -> None:
-        assert _retry.backoff_delay(0, retry_after=delay) == delay
+    def test_retry_delay_stays_bounded(self, delay: float) -> None:
+        assert _retry.backoff_delay(0, retry_after=delay) == 8.0
 
     @pytest.mark.parametrize("delay", [-1.0, float("inf"), float("-inf"), float("nan")])
     def test_invalid_retry_after_uses_local_backoff(self, delay: float) -> None:
@@ -51,11 +53,11 @@ class TestSyncRetries:
         self, mock_request: MagicMock, mock_sleep: MagicMock
     ) -> None:
         limited = _response(429)
-        limited.headers["Retry-After"] = "30"
+        limited.headers["Retry-After"] = "8"
         mock_request.side_effect = [limited, _response(200, {"events": []})]
         with PolymarketUS() as client:
             assert client.events.list() == {"events": []}
-        mock_sleep.assert_called_once_with(30.0)
+        mock_sleep.assert_called_once_with(8.0)
 
     @patch("time.sleep")
     @patch.object(httpx.Client, "request")
@@ -153,11 +155,11 @@ class TestAsyncRetries:
         self, mock_request: AsyncMock, mock_sleep: AsyncMock
     ) -> None:
         limited = _response(429)
-        limited.headers["Retry-After"] = "30"
+        limited.headers["Retry-After"] = "8"
         mock_request.side_effect = [limited, _response(200, {"events": []})]
         async with AsyncPolymarketUS() as client:
             assert await client.events.list() == {"events": []}
-        mock_sleep.assert_awaited_once_with(30.0)
+        mock_sleep.assert_awaited_once_with(8.0)
 
     @patch("asyncio.sleep", new_callable=AsyncMock)
     @patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock)
@@ -173,3 +175,56 @@ class TestAsyncRetries:
         assert mock_request.call_count == 2
         assert mock_sleep.await_count == 1
         await client.close()
+
+
+@pytest.mark.parametrize("header", ["30", "3600", "100000000000000000000", "9" * 400])
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_oversized_retry_after_preserves_status_error(
+    header: str, asynchronous: bool
+) -> None:
+    body = {"message": "rate limited", "details": [{"reason": "quota exhausted"}]}
+    response = _response(429, body)
+    response.headers["Retry-After"] = header
+    with (
+        patch("time.sleep") as sync_sleep,
+        patch("asyncio.sleep", new_callable=AsyncMock) as async_sleep,
+    ):
+        with pytest.raises(RateLimitError) as exc_info:
+            if asynchronous:
+                with patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock) as request:
+                    request.return_value = response
+                    async with AsyncPolymarketUS(timeout=0.001) as client:
+                        await client.events.list()
+            else:
+                with patch.object(httpx.Client, "request") as request:
+                    request.return_value = response
+                    with PolymarketUS(timeout=0.001) as client:
+                        client.events.list()
+        assert request.call_count == 1
+        sync_sleep.assert_not_called()
+        async_sleep.assert_not_awaited()
+    error = exc_info.value
+    assert error.status_code == 429
+    assert error.body == body
+    assert error.response is response
+    assert error.response.headers["Retry-After"] == header
+    assert error.response.text == response.text
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_oversized_retry_after_does_not_reach_real_timer(asynchronous: bool) -> None:
+    # Do not mock sleep: sync would overflow, async would outlive this test's bound.
+    response = _response(429)
+    response.headers["Retry-After"] = "100000000000000000000"
+    with pytest.raises(RateLimitError):
+        if asynchronous:
+            with patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock) as request:
+                request.return_value = response
+                async with AsyncPolymarketUS(timeout=0.001) as client:
+                    await asyncio.wait_for(client.events.list(), timeout=1)
+        else:
+            with patch.object(httpx.Client, "request") as request:
+                request.return_value = response
+                with PolymarketUS(timeout=0.001) as client:
+                    client.events.list()
+    assert request.call_count == 1

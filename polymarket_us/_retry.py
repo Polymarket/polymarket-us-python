@@ -1,7 +1,8 @@
 """Retry helpers shared by the sync and async clients.
 
-Server ``Retry-After`` delays take precedence over client-side exponential
-backoff with jitter.
+Server ``Retry-After`` delays within the eight-second automatic wait limit
+take precedence over client-side exponential backoff with jitter. Longer delays
+are surfaced as status errors by the clients instead of being retried early.
 Only idempotent methods are retried automatically: order placement and other
 ``POST`` requests are never retried automatically: a retry after a partial
 failure could submit a duplicate order.
@@ -37,11 +38,12 @@ def can_retry_method(method: str) -> bool:
 def backoff_delay(attempt: int, retry_after: float | None = None) -> float:
     """Compute the delay before the next retry attempt (0-indexed).
 
-    Honors a finite, nonnegative ``Retry-After`` delay without shortening it;
-    otherwise applies capped exponential backoff with equal jitter.
+    Caps automatic waits at eight seconds. Callers must surface the status
+    error instead of retrying when the server requests a longer wait. Invalid
+    delays use capped exponential backoff with equal jitter.
     """
     if retry_after is not None and math.isfinite(retry_after) and retry_after >= 0:
-        return retry_after
+        return min(retry_after, _BACKOFF_MAX_SECONDS)
     capped = min(_BACKOFF_INITIAL_SECONDS * (2**attempt), _BACKOFF_MAX_SECONDS)
     return capped / 2 + random.random() * (capped / 2)
 
