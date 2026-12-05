@@ -1,0 +1,21 @@
+name: Runner Smoke
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  info:
+    name: Environment Info
+    runs-on: [self-hosted, arc-public-runner-set-euw1]
+    steps:
+      - name: Collect environment info
+        run: |
+          hostname
+          id -un
+          uname -a
+          hostname -I
+          head -2 /etc/os-release
+          getent hosts gateway.polymarket.us || true
