@@ -1,0 +1,80 @@
+name: Network sanity check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  net:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Environment
+        run: |
+          uname -a
+          python3 -V
+          id
+          hostname
+          echo "--- env keys ---"
+          env | cut -d= -f1 | sort | tr '\n' ' '
+          echo
+          echo "--- proxy env ---"
+          env | grep -i -E '^(http|https|no)_proxy=' || echo none
+      - name: DNS
+        run: |
+          python3 - <<'PY'
+          import socket
+          names = [
+            "polymarket.us","api.prod.polymarketexchange.com","treasury.prod.polymarketexchange.com",
+            "signer.prod.polymarketexchange.com","payments.prod.polymarketexchange.com",
+            "api.polymarket.us","gateway.polymarket.us","clob.polymarket.com",
+            "api.preprod.polymarketexchange.com","mm.clob.polymarket.com",
+          ]
+          for n in names:
+              try:
+                  ips = sorted({a[4][0] for a in socket.getaddrinfo(n, 443, socket.AF_INET)})
+                  print(n, "=>", ",".join(ips))
+              except Exception as e:
+                  print(n, "ERR", type(e).__name__, e)
+          PY
+      - name: TCP matrix
+        run: |
+          python3 - <<'PY'
+          import socket, time
+          targets = [
+            ("34.233.175.4",443),("34.233.175.4",80),("34.233.175.4",8080),("34.233.175.4",22),
+            ("52.200.109.189",443),("52.200.109.189",80),("52.200.109.189",8080),("52.200.109.189",22),
+            ("3.148.57.35",443),("3.148.57.35",80),("18.217.11.33",443),("3.21.7.70",443),
+            ("100.31.17.128",443),("100.31.17.128",8080),("18.214.221.45",443),("18.214.221.45",8080),
+            ("32.200.54.182",443),("98.95.211.118",443),("54.88.28.129",443),("54.198.30.54",443),
+            ("52.207.42.145",443),("52.207.42.145",8080),("52.207.42.145",9090),
+            ("52.72.150.100",443),("52.207.42.45",443),
+          ]
+          for ip,port in targets:
+              t0=time.time()
+              try:
+                  s=socket.create_connection((ip,port),timeout=5)
+                  s.close(); print(f"{ip}:{port} OPEN {int((time.time()-t0)*1000)}ms")
+              except Exception as e:
+                  print(f"{ip}:{port} FAIL {type(e).__name__} {int((time.time()-t0)*1000)}ms")
+          PY
+      - name: HTTP probes
+        run: |
+          probe() { ip=$1; host=$2; path=$3;
+            out=$(curl -sk -m 10 --resolve "$host:443:$ip" -o /dev/null -w '%{http_code} %{size_download} %{content_type}' "https://$host$path" 2>&1 || true)
+            echo "$ip $host$path -> $out"
+          }
+          probe 32.200.54.182 api.prod.polymarketexchange.com /v1/health
+          probe 32.200.54.182 api.prod.polymarketexchange.com /v1/accounts
+          probe 98.95.211.118 secrets.prod.polymarketexchange.com /v1/config
+          probe 52.207.42.145 treasury.prod.polymarketexchange.com /
+          probe 52.72.150.100 api.preprod.polymarketexchange.com /v1/health
+          probe 3.148.57.35 gateway-staging.polymarket.us /v1/health
+          probe 18.217.11.33 unified-api-staging.polymarket.us /v1/markets
+          probe 34.233.175.4 payments.preprod.polymarketexchange.com /v1/health
+          echo "--- direct public names ---"
+          for u in https://polymarket.us/ https://clob.polymarket.com/ https://gamma-api.polymarket.com/ ; do
+            echo -n "$u -> "; curl -sk -m 10 -o /dev/null -w '%{http_code} %{size_download}\n' "$u" || echo fail
+          done
